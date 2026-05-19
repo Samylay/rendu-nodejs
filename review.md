@@ -35,7 +35,7 @@ adapters → application → domain
 
 ## Two inbound adapters, zero use-case changes
 
-The MCP server (`src/adapters/inbound/mcp/`) and the Fastify HTTP server (`src/adapters/inbound/http/`) both call the same `RagUseCase`, `AgentLoopUseCase`, etc. The MCP server just uses a different outbound adapter for chunks (`InMemoryChunkRepository` instead of SQLite) — the use case itself doesn't know or care. This is the canonical demonstration that ports & adapters works.
+The MCP server (`src/adapters/inbound/mcp/`) and the Fastify HTTP server (`src/adapters/inbound/http/`) both call the same `RagUseCase`, `AgentLoopUseCase`, etc. The MCP server uses a different outbound adapter for chunks (`InMemoryChunkRepository` instead of SQLite) — the use case itself doesn't know or care. This is the canonical demonstration that ports & adapters works.
 
 ## Use cases are pure orchestration
 
@@ -51,26 +51,80 @@ It's a pure math function with no I/O, no dependency on storage format. The appl
 
 ---
 
-# Self-review
+# Code Review & Fixes Applied
 
-## Strengths
+A full code review was conducted after the initial migration. Six issues were identified and fixed.
 
-- `tsc --noEmit` passes with `strict: true` — no type holes
-- The `InMemoryChunkRepository` swap proves the architecture isn't just theoretical: the MCP process gets identical search behavior with zero SQL
-- `AgentEvent` is a discriminated union defined in domain — the HTTP adapter just calls `send(event)` directly, no mapping layer needed
-- `NotFoundError` is a domain error; adapters translate it to HTTP 404 — errors cross boundaries cleanly
-- `streamChat` and `ragChat` use async generators — framework-agnostic, no SSE vocabulary leaks into use cases
+## Fixed: NDJSON stream buffering (`OllamaLlmAdapter.ts`)
 
-## One honest limitation
+**Problem:** The original `parseNdjsonChunk` function split each TCP chunk on `\n` and called `JSON.parse` immediately. TCP segments do not align with JSON newlines — a large streaming response can split a line across two chunks, causing `JSON.parse` to throw and crash the stream intermittently.
 
-- The `conversationsRoute` SSE error handling is slightly awkward when `NotFoundError` fires after headers are sent (SSE already started). This is a known SSE constraint, not an architecture flaw — the original JS had the same issue. In production you'd validate the conversation ID before opening the SSE stream.
-- `RagUseCase` takes an optional `llm?: LlmPort` to support the MCP use case (search-only). Splitting into `RagSearchUseCase` / `RagChatUseCase` would be cleaner at scale, but for a 6-module school project the optional is a pragmatic choice.
+**Fix:** Replaced the stateless helper with a `parseNdjsonStream` async generator that maintains a `remainder` string across chunks, only emitting complete newline-terminated lines. The `chunk as ArrayBuffer` cast was also corrected to `chunk as Uint8Array`.
 
-## What I'd change at scale
+```typescript
+async function* parseNdjsonStream(body: ReadableStream<Uint8Array>): AsyncGenerator<OllamaChunk> {
+  let remainder = ''
+  for await (const chunk of body) {
+    const text = remainder + Buffer.from(chunk as Uint8Array).toString('utf8')
+    const lines = text.split('\n')
+    remainder = lines.pop() ?? ''
+    for (const line of lines) {
+      if (line.trim()) yield JSON.parse(line) as OllamaChunk
+    }
+  }
+  if (remainder.trim()) yield JSON.parse(remainder) as OllamaChunk
+}
+```
 
-- Add inbound port interfaces (`IChatUseCase`, `IAgentLoopUseCase`) so adapters depend on abstractions even on the inbound side — useful when multiple inbound adapters need to be independently versioned
-- Replace type-assertion SQLite rows with a dedicated mapper function per entity
+## Fixed: `Database` type removed from `Container` interface (`container.ts`, `app.ts`)
+
+**Problem:** `Container` exposed `db: Database.Database`, leaking a `better-sqlite3` infrastructure type through the interface boundary. `app.ts` had to import that type transitively just to call `db.close()` on shutdown.
+
+**Fix:** Replaced with `dispose(): void`. The composition root implements it as `() => db.close()`. The `Database` type is now fully encapsulated inside `container.ts`.
+
+## Fixed: SSE teardown standardized to `request.raw` (`agentRoute.ts`, `ragRoute.ts`)
+
+**Problem:** `agentRoute` used `request.socket.once(...)` with a redundant manual `removeListener` in `finally`; `ragRoute` also used `request.socket`. The other two routes already used `request.raw`. Mixed API surfaces for the same operation.
+
+**Fix:** Both routes now use `request.raw.once('close', ...)`. The redundant `removeListener` in `agentRoute` was removed (`.once` auto-removes its listener).
+
+## Fixed: MCP boot error handling (`mcpServer.ts`)
+
+**Problem:** `await indexDocs.execute()` at startup had no try/catch. If `docs/` was missing or Ollama was unreachable, the process died with an unhandled rejection and no user-visible message.
+
+**Fix:** Wrapped in try/catch with a descriptive `process.stderr.write` on failure, mirroring the pattern in `server.ts`.
+
+## Fixed: `search_docs` argument validation in MCP (`mcpServer.ts`)
+
+**Problem:** MCP tool arguments for `search_docs` were cast directly (`args.query as string`) without validation. A client sending `{ query: 42 }` would pass a number through to `rag.search()`.
+
+**Fix:** Added a Zod schema matching the pattern used by `BuiltinToolExecutor`:
+
+```typescript
+const searchDocsSchema = z.object({
+  query: z.string().min(1),
+  k: z.number().int().positive().optional()
+})
+```
+
+## Fixed: `sqlite-vec` removed from `package.json`
+
+**Problem:** `sqlite-vec` was listed as a production dependency but never imported anywhere in the source.
+
+**Fix:** Removed from `package.json`.
 
 ---
 
-The architecture is solid for its scope. Every anti-pattern from the skill is avoided: no ORM in domain, no `req`/`res` in use cases, no raw DB rows returned from use cases, no scattered wiring.
+# Remaining limitations
+
+- **`conversationsRoute` SSE + `NotFoundError`**: when the conversation doesn't exist, headers are already sent before the error is detected, so the 404 must be delivered as an SSE error event rather than an HTTP 404. In production, a pre-flight `GET /conversations/:id` check before opening the stream would avoid this.
+- **`RagUseCase` optional LLM**: `llm?: LlmPort` is optional to support the MCP process (search-only). Splitting into `RagSearchUseCase` / `RagChatUseCase` would be cleaner at scale; the optional is a pragmatic choice for this scope.
+
+# What would change at scale
+
+- Add inbound port interfaces (`IChatUseCase`, `IAgentLoopUseCase`) so HTTP and MCP adapters depend on abstractions, not concrete use-case classes
+- Replace type-assertion SQLite rows (`as Conversation`) with dedicated mapper functions per entity
+
+---
+
+The architecture is solid for its scope. Every anti-pattern is avoided: no ORM in domain, no `req`/`res` in use cases, no raw DB rows returned from use cases, no scattered wiring.
